@@ -1,12 +1,22 @@
 // =============================================================================
-//  SBUAnalyzer.h  —  主解碼器 (WorkerThread 在背景執行緒中逐 sample 解析)
+//  SBUAnalyzer.h  —  USB4 Sideband Channel 解碼器
 //
-//  解碼分兩層：
-//    Layer 1  ReadSymbol()     : 位元層。找 start bit -> 在每個 bit 中心取樣
-//                                -> parity -> stop bit，得到一個 symbol (byte)
-//    Layer 2  ProcessSymbol()  : 封包層。狀態機
-//                                Header -> Command -> [Length] -> Payload -> Checksum
-//                                每完成一個欄位就輸出一個 Frame (= 一個 bubble)
+//  兩層架構：
+//    Layer 1  ReadSymbol()    : 10-bit start/stop symbol (start=0, 8 bits LSB first, stop=1)
+//    Layer 2  ProcessSymbol() : transaction 狀態機
+//
+//        Idle ──FEh──► AfterDle ──LSE(10xxxxxx)──► LtClse ──CLSE──► 輸出 LT
+//                         │
+//                         └──STX(00/01xxxxxx)──► Body ◄──┐
+//                                                 │ FEh   │ FEh (stuffing → 資料 FEh)
+//                                                 ▼       │
+//                                            BodyAfterDle ┘
+//                                                 │ 40h (ETX)
+//                                                 ▼
+//                                     輸出 AT / RT (含 CRC 驗證)
+//
+//  AT/RT 長度不固定，最後兩個 symbol 才是 CRC，所以整個 transaction 收齊 (看到 DLE ETX)
+//  後才一次輸出所有欄位 frame。
 // =============================================================================
 #ifndef SBU_ANALYZER_H
 #define SBU_ANALYZER_H
@@ -37,31 +47,37 @@ class ANALYZER_EXPORT SBUAnalyzer : public Analyzer2
     virtual bool NeedsRerun();
 
   protected:
-    // ---- Layer 1：位元層 ---------------------------------------------------
     struct Symbol
     {
-        U32 value;       // 解出的資料 (依 bit order 組好)
-        U64 start;       // start bit 第一個 sample
-        U64 end;         // 最後一個 stop bit 的最後 sample
-        U8 flags;        // SBU_FLAG_FRAMING_ERROR / SBU_FLAG_PARITY_ERROR
+        U8 value;
+        U64 start; // 第一個 sample
+        U64 end;   // 最後一個 sample
+        U8 flags;  // SB_FLAG_FRAMING_ERROR
     };
-    bool ReadSymbol( Symbol& symbol ); // false = 雜訊 (start bit 沒撐到中心)
+
+    enum class State
+    {
+        Idle,
+        AfterDle,
+        LtClse,
+        Body,
+        BodyAfterDle
+    };
+
+    // Layer 1
+    bool ReadSymbol( Symbol& symbol );
     U64 BitCenter( U64 start_sample, double bit_index ) const;
 
-    // ---- Layer 2：封包層 ---------------------------------------------------
-    void ResetPacket();
+    // Layer 2
     void ProcessSymbol( const Symbol& symbol );
-    void AfterCommandOrLength();             // command/length 收完，決定下一個狀態
-    void FinishPacket( U64 last_sample );    // 輸出 checksum frame、commit packet
-    void OnPacketComplete( bool checksum_ok ); // TODO(SBU): 協議語意解析 hook
-    bool PacketInProgress() const;
-    void AbortPacket( U64 at_sample, U8 reason_flag );
-    void EmitPendingHeaderAsUnknown();
+    void FinishLt( const Symbol& clse );
+    void FinishAtRt( const Symbol& etx );
+    void AbortTransaction( U8 reason_flag );
+    void ResetTransaction();
+    void OnTransactionComplete( U8 stx, const std::vector<U8>& data, bool crc_ok ); // TODO(SBU) hook
 
-    // 輸出一個欄位 frame (同時產生 FrameV2 給 Data Table / HLA)
     void EmitFrame( SBUFrameType type, U64 start, U64 end, U64 data1, U64 data2, U8 flags );
 
-    // ---- SDK 物件 -----------------------------------------------------------
     std::unique_ptr<SBUAnalyzerSettings> mSettings;
     std::unique_ptr<SBUAnalyzerResults> mResults;
     AnalyzerChannelData* mChannel;
@@ -69,38 +85,24 @@ class ANALYZER_EXPORT SBUAnalyzer : public Analyzer2
     SBUSimulationDataGenerator mSimulationDataGenerator;
     bool mSimulationInitialized;
 
-    // ---- 解碼參數 (WorkerThread 開始時由 settings 算出) ---------------------
     U32 mSampleRateHz;
     double mSamplesPerBit;
-    BitState mIdleState;  // idle 電位
-    BitState mStartState; // start bit 電位 (= idle 的反相)
-    bool mInverted;       // true: 實體 High = 邏輯 0
+    BitState mIdleState;
+    BitState mStartState;
+    bool mInverted;
 
-    // ---- 封包解析狀態 -------------------------------------------------------
-    SBUParseState mState;
-    std::vector<Symbol> mPendingHeader; // 正在比對中的 header symbols
-    U64 mPacketStart;
-    U64 mLastFrameEnd;   // 確保 frame 不重疊
+    // transaction 狀態
+    State mState;
+    Symbol mDle;          // 起始 DLE
+    Symbol mLse;          // LT 的 LSE
+    Symbol mPendingDle;   // body 中遇到的 FEh (等下一個 symbol 判斷是 stuffing 還是 ETX)
+    std::vector<Symbol> mBody; // 去除 stuffing 後的 STX + data + LCRC + HCRC
+
+    U64 mLastFrameEnd;
     U64 mLastSymbolEnd;
     bool mHasLastSymbol;
-
-    U32 mCommandValue;
-    U32 mCommandReceived;
-    U64 mCommandStart;
-    U8 mCommandFlags;
-
-    U32 mPayloadLength;
-    U32 mPayloadIndex;
-    std::vector<U8> mPayload;
-    std::vector<U8> mChecksumData; // 參與 checksum 計算的 bytes
-
-    U64 mChecksumValue;
-    U32 mChecksumReceived;
-    U64 mChecksumStart;
-    U8 mChecksumFlags;
 };
 
-// Logic 2 用這三個 C 函式載入 plugin (名稱不可更改)
 extern "C" ANALYZER_EXPORT const char* __cdecl GetAnalyzerName();
 extern "C" ANALYZER_EXPORT Analyzer* __cdecl CreateAnalyzer();
 extern "C" ANALYZER_EXPORT void __cdecl DestroyAnalyzer( Analyzer* analyzer );
