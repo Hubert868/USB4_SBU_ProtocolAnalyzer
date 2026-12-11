@@ -1,11 +1,12 @@
 #include "SBUSimulationDataGenerator.h"
 #include "SBUAnalyzerSettings.h"
 #include "SBUChecksum.h"
+#include "SBUTypes.h"
 
 #include <AnalyzerHelpers.h>
 
 SBUSimulationDataGenerator::SBUSimulationDataGenerator()
-    : mSettings( NULL ), mSimulationSampleRateHz( 0 ), mSamplesPerBit( 1.0 ), mSampleAccumulator( 0.0 ), mPacketCounter( 0 )
+    : mSettings( NULL ), mSimulationSampleRateHz( 0 ), mSamplesPerBit( 1.0 ), mSampleAccumulator( 0.0 ), mStep( 0 )
 {
 }
 
@@ -24,6 +25,74 @@ void SBUSimulationDataGenerator::Initialize( U32 simulation_sample_rate, SBUAnal
     mSbuSimulationData.SetInitialBitState( mSettings->mIdleLevel == 1 ? BIT_LOW : BIT_HIGH );
 }
 
+std::vector<U8> SBUSimulationDataGenerator::BuildLt( U8 lse )
+{
+    std::vector<U8> out;
+    out.push_back( SB_DLE );
+    out.push_back( lse );
+    out.push_back( static_cast<U8>( ~lse ) );
+    return out;
+}
+
+std::vector<U8> SBUSimulationDataGenerator::BuildAtRt( U8 stx, const std::vector<U8>& data, bool corrupt_crc )
+{
+    std::vector<U8> crc_input;
+    crc_input.push_back( stx );
+    crc_input.insert( crc_input.end(), data.begin(), data.end() );
+    U16 crc = SBUChecksum::Usb4Crc16( crc_input.data(), crc_input.size() );
+    if( corrupt_crc )
+        crc ^= 0x0001;
+
+    std::vector<U8> payload = data; // data + LCRC + HCRC 需要 stuffing
+    payload.push_back( static_cast<U8>( crc & 0xFF ) );
+    payload.push_back( static_cast<U8>( crc >> 8 ) );
+
+    std::vector<U8> out;
+    out.push_back( SB_DLE );
+    out.push_back( stx );
+    for( size_t i = 0; i < payload.size(); i++ )
+    {
+        if( payload[ i ] == SB_DLE )
+            out.push_back( SB_DLE ); // DLE stuffing
+        out.push_back( payload[ i ] );
+    }
+    out.push_back( SB_DLE );
+    out.push_back( SB_ETX );
+    return out;
+}
+
+void SBUSimulationDataGenerator::NextTransaction( std::vector<U8>& symbols )
+{
+    // =========================================================================
+    // TODO(SBU): 可換成實際擷取到的 transaction 序列，方便離線測試
+    // =========================================================================
+    switch( mStep % 7 )
+    {
+    case 0: // LT_Resume, lane 0
+        symbols = BuildLt( 0x82 );
+        break;
+    case 1: // AT command：讀 Link Configuration (REG 0x0C, LEN 3)
+        symbols = BuildAtRt( 0x05, { 0x0C, 0x03 } );
+        break;
+    case 2: // AT response：00 B3 03 (與實際擷取相同)
+        symbols = BuildAtRt( 0x04, { 0x0C, 0x03, 0x00, 0xB3, 0x03 } );
+        break;
+    case 3: // AT command：寫 Opcode，資料含 FEh 測試 stuffing
+        symbols = BuildAtRt( 0x05, { 0x08, 0x84, 'N', 'V', 0xFE, 'R' } );
+        break;
+    case 4: // AT response：寫入成功
+        symbols = BuildAtRt( 0x04, { 0x08, 0x84, 0x00 } );
+        break;
+    case 5: // Broadcast RT
+        symbols = BuildAtRt( 0x61, { 0x05, 0x31 } ); // STX: Start=01b, Broadcast=1, Index=0, Cmd=1
+        break;
+    default: // 故意錯誤 CRC
+        symbols = BuildAtRt( 0x04, { 0x0C, 0x03, 0x00, 0xB3, 0x03 }, true );
+        break;
+    }
+    mStep++;
+}
+
 U32 SBUSimulationDataGenerator::GenerateSimulationData( U64 largest_sample_requested, U32 sample_rate,
                                                         SimulationChannelDescriptor** simulation_channel )
 {
@@ -32,108 +101,26 @@ U32 SBUSimulationDataGenerator::GenerateSimulationData( U64 largest_sample_reque
 
     while( mSbuSimulationData.GetCurrentSampleNumber() < adjusted_largest_sample )
     {
-        std::vector<U8> packet;
-        BuildPacket( packet );
-
-        for( size_t i = 0; i < packet.size(); i++ )
+        std::vector<U8> symbols;
+        NextTransaction( symbols );
+        for( size_t i = 0; i < symbols.size(); i++ )
         {
-            WriteSymbol( packet[ i ] );
-            AdvanceBits( 1.0 ); // byte 之間留 1 bit idle (TODO(SBU): 依實際波形調整)
+            WriteSymbol( symbols[ i ] );
+            AdvanceBits( 2.0 ); // symbol 間隔 (實測約 2 µs)
         }
-
-        AdvanceBits( 50.0 ); // 封包之間 idle (需大於 Inter-byte Timeout 才看得出切封包)
+        AdvanceBits( 300.0 ); // transaction 間隔
     }
 
     *simulation_channel = &mSbuSimulationData;
     return 1;
 }
 
-void SBUSimulationDataGenerator::BuildPacket( std::vector<U8>& packet )
+void SBUSimulationDataGenerator::WriteSymbol( U8 value )
 {
-    // =========================================================================
-    // TODO(SBU): 若想模擬真實流量，把這裡換成實際 command / payload 範例
-    // =========================================================================
-    packet.clear();
-    std::vector<U8> cs_data;
-
-    // Header
-    for( size_t i = 0; i < mSettings->mHeaderBytes.size(); i++ )
-    {
-        packet.push_back( mSettings->mHeaderBytes[ i ] );
-        if( mSettings->mChecksumIncludesHeader )
-            cs_data.push_back( mSettings->mHeaderBytes[ i ] );
-    }
-
-    // Command (遞增)
-    const U32 command = mPacketCounter & ( mSettings->mCommandBytes == 2 ? 0xFFFF : 0xFF );
-    if( mSettings->mCommandBytes == 2 )
-    {
-        packet.push_back( static_cast<U8>( command >> 8 ) );
-        cs_data.push_back( static_cast<U8>( command >> 8 ) );
-    }
-    packet.push_back( static_cast<U8>( command ) );
-    cs_data.push_back( static_cast<U8>( command ) );
-
-    // Length + Payload
-    U32 payload_len = mSettings->mFixedPayloadLength;
-    if( mSettings->mLengthMode == 1 )
-    {
-        payload_len = 1 + ( mPacketCounter % 8 ); // 1~8 bytes
-        S32 field = static_cast<S32>( payload_len ) - mSettings->mLengthOffset;
-        if( field < 0 )
-            field = 0;
-        const U8 len_byte = static_cast<U8>( field );
-        packet.push_back( len_byte );
-        cs_data.push_back( len_byte );
-    }
-    for( U32 i = 0; i < payload_len; i++ )
-    {
-        const U8 b = static_cast<U8>( 0x10 * ( mPacketCounter & 0x0F ) + i );
-        packet.push_back( b );
-        cs_data.push_back( b );
-    }
-
-    // Checksum (每 8 包故意錯一次)
-    const SBUChecksum::Type type = static_cast<SBUChecksum::Type>( mSettings->mChecksumType );
-    const U32 width = SBUChecksum::WidthInBytes( type );
-    if( width > 0 )
-    {
-        U64 cs = SBUChecksum::Compute( type, cs_data );
-        if( ( mPacketCounter % 8 ) == 7 )
-            cs ^= 0x01;
-        for( S32 i = static_cast<S32>( width ) - 1; i >= 0; i-- )
-            packet.push_back( static_cast<U8>( cs >> ( 8 * i ) ) ); // big-endian
-    }
-
-    mPacketCounter++;
-}
-
-void SBUSimulationDataGenerator::WriteSymbol( U32 value )
-{
-    const U32 data_bits = mSettings->mDataBits;
-    const bool msb_first = ( mSettings->mBitOrder == 1 );
-
-    WriteLogicalBit( 0, 1.0 ); // start bit = 邏輯 0
-
-    U32 ones = 0;
-    for( U32 i = 0; i < data_bits; i++ )
-    {
-        const U32 shift = msb_first ? ( data_bits - 1 - i ) : i;
-        const U32 bit = ( value >> shift ) & 1;
-        ones += bit;
-        WriteLogicalBit( bit, 1.0 );
-    }
-
-    if( mSettings->mParity != 0 )
-    {
-        // Even：總 1 數為偶數；Odd：為奇數
-        U32 p = ( ones & 1 );
-        if( mSettings->mParity == 2 )
-            p ^= 1;
-        WriteLogicalBit( p, 1.0 );
-    }
-
-    WriteLogicalBit( 1, mSettings->mStopBits ); // stop bit = 邏輯 1 (idle)
+    WriteLogicalBit( 0, 1.0 ); // start
+    for( U32 i = 0; i < 8; i++ )
+        WriteLogicalBit( ( value >> i ) & 1, 1.0 ); // bit0 先
+    WriteLogicalBit( 1, 1.0 ); // stop
 }
 
 void SBUSimulationDataGenerator::WriteLogicalBit( U32 bit, double bit_count )

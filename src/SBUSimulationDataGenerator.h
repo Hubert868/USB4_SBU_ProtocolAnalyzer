@@ -1,9 +1,9 @@
 // =============================================================================
-//  SBUSimulationDataGenerator.h  —  沒有接硬體時，Logic 2 用 "Demo" 模式產生的模擬波形
+//  SBUSimulationDataGenerator.h  —  Logic 2 Demo 模式的 USB4 Sideband 模擬波形
 //
-//  依目前設定產生封包：Header + Command(遞增) + [Length] + Payload + Checksum。
-//  每 8 個封包故意放一個錯誤 checksum，方便確認錯誤顯示。
-//  協議細節改了之後，這裡也要同步，模擬才會跟解碼對得上。
+//  依序循環送出：LT_Resume、AT 讀取 Link Configuration (cmd/rsp)、
+//  AT 寫入 Opcode (含 FEh → 測試 DLE stuffing)、寫入回應、Broadcast RT，
+//  每輪最後一筆故意給錯 CRC，用來確認紅色錯誤顯示。
 // =============================================================================
 #ifndef SBU_SIMULATION_DATA_GENERATOR_H
 #define SBU_SIMULATION_DATA_GENERATOR_H
@@ -22,17 +22,21 @@ class SBUSimulationDataGenerator
     void Initialize( U32 simulation_sample_rate, SBUAnalyzerSettings* settings );
     U32 GenerateSimulationData( U64 newest_sample_requested, U32 sample_rate, SimulationChannelDescriptor** simulation_channel );
 
+    // 給測試共用：把 STX + data 組成完整 AT/RT transaction (含 CRC、stuffing、DLE ETX)
+    static std::vector<U8> BuildAtRt( U8 stx, const std::vector<U8>& data, bool corrupt_crc = false );
+    static std::vector<U8> BuildLt( U8 lse );
+
   protected:
-    void BuildPacket( std::vector<U8>& packet );
-    void WriteSymbol( U32 value );
+    void NextTransaction( std::vector<U8>& symbols );
+    void WriteSymbol( U8 value );
     void WriteLogicalBit( U32 bit, double bit_count );
     void AdvanceBits( double bit_count );
 
     SBUAnalyzerSettings* mSettings;
     U32 mSimulationSampleRateHz;
     double mSamplesPerBit;
-    double mSampleAccumulator; // 處理非整數 samples/bit 的累積誤差
-    U32 mPacketCounter;
+    double mSampleAccumulator;
+    U32 mStep;
 
     SimulationChannelDescriptor mSbuSimulationData;
 };

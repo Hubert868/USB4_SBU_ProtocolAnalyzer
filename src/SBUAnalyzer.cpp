@@ -7,12 +7,10 @@
 
 static const char* kAnalyzerName = "SBU Protocol Analyzer";
 
-static const U8 kErrorFlagsMask =
-    SBU_FLAG_FRAMING_ERROR | SBU_FLAG_PARITY_ERROR | SBU_FLAG_CHECKSUM_ERROR | SBU_FLAG_TIMEOUT | SBU_FLAG_LENGTH_ERROR;
+// USB4 symbol 格式 (4.1.1.1)：固定 8 data bits, LSB first, 1 stop bit, 無 parity
+static const U32 kDataBits = 8;
+static const double kStopBits = 1.0;
 
-// =============================================================================
-//  建構 / 解構
-// =============================================================================
 SBUAnalyzer::SBUAnalyzer()
     : Analyzer2(),
       mSettings( new SBUAnalyzerSettings() ),
@@ -23,24 +21,13 @@ SBUAnalyzer::SBUAnalyzer()
       mIdleState( BIT_HIGH ),
       mStartState( BIT_LOW ),
       mInverted( false ),
-      mState( SBUParseState::Header ),
-      mPacketStart( 0 ),
+      mState( State::Idle ),
       mLastFrameEnd( 0 ),
       mLastSymbolEnd( 0 ),
-      mHasLastSymbol( false ),
-      mCommandValue( 0 ),
-      mCommandReceived( 0 ),
-      mCommandStart( 0 ),
-      mCommandFlags( 0 ),
-      mPayloadLength( 0 ),
-      mPayloadIndex( 0 ),
-      mChecksumValue( 0 ),
-      mChecksumReceived( 0 ),
-      mChecksumStart( 0 ),
-      mChecksumFlags( 0 )
+      mHasLastSymbol( false )
 {
     SetAnalyzerSettings( mSettings.get() );
-    UseFrameV2(); // 啟用 FrameV2：Logic 2 的 Data Table 與 High-Level Analyzer 會使用
+    UseFrameV2();
 }
 
 SBUAnalyzer::~SBUAnalyzer()
@@ -56,28 +43,24 @@ void SBUAnalyzer::SetupResults()
 }
 
 // =============================================================================
-//  WorkerThread：主迴圈
+//  WorkerThread
 // =============================================================================
 void SBUAnalyzer::WorkerThread()
 {
-    // ---- 由設定計算解碼參數 ----
     mSampleRateHz = GetSampleRate();
     mSamplesPerBit = static_cast<double>( mSampleRateHz ) / static_cast<double>( mSettings->mBitRate );
     mInverted = ( mSettings->mIdleLevel == 1 );
     mIdleState = mInverted ? BIT_LOW : BIT_HIGH;
     mStartState = mInverted ? BIT_HIGH : BIT_LOW;
 
-    // TODO(SBU): 若 mSamplesPerBit < 4，取樣率不足，解碼可能不穩 (建議 >= 8 倍 bit rate)
-
     mChannel = GetAnalyzerChannelData( mSettings->mInputChannel );
 
     mLastFrameEnd = 0;
     mHasLastSymbol = false;
-    ResetPacket();
+    ResetTransaction();
 
-    const U64 timeout_samples = static_cast<U64>( mSettings->mInterByteTimeoutBits * mSamplesPerBit );
+    const U64 timeout_samples = static_cast<U64>( mSettings->mTransactionTimeoutBits * mSamplesPerBit );
 
-    // 擷取開始時線路可能不在 idle，先移到 idle
     if( mChannel->GetBitState() != mIdleState )
         mChannel->AdvanceToNextEdge();
 
@@ -87,14 +70,13 @@ void SBUAnalyzer::WorkerThread()
         if( !ReadSymbol( symbol ) )
         {
             CheckIfThreadShouldExit();
-            continue; // 雜訊 / glitch，繼續找下一個 start bit
+            continue;
         }
 
-        // ---- Inter-byte timeout：中斷未完成的封包 ----
-        if( mSettings->mInterByteTimeoutBits > 0 && mHasLastSymbol && PacketInProgress() &&
+        if( mSettings->mTransactionTimeoutBits > 0 && mHasLastSymbol && mState != State::Idle &&
             symbol.start > mLastSymbolEnd + timeout_samples )
         {
-            AbortPacket( mLastSymbolEnd, SBU_FLAG_TIMEOUT );
+            AbortTransaction( SB_FLAG_TIMEOUT );
         }
 
         ProcessSymbol( symbol );
@@ -109,12 +91,10 @@ void SBUAnalyzer::WorkerThread()
 }
 
 // =============================================================================
-//  Layer 1：位元層
+//  Layer 1：symbol
 // =============================================================================
 U64 SBUAnalyzer::BitCenter( U64 start_sample, double bit_index ) const
 {
-    // bit_index 0 = start bit；在每個 bit 的中心取樣
-    // TODO(SBU): 若協議需要不同取樣點 (例如 bit 的 1/3 處)，把 0.5 改掉
     return start_sample + static_cast<U64>( ( bit_index + 0.5 ) * mSamplesPerBit );
 }
 
@@ -122,349 +102,302 @@ bool SBUAnalyzer::ReadSymbol( Symbol& symbol )
 {
     Channel& ch = mSettings->mInputChannel;
 
-    // 1) 確保目前在 idle，再找下一個邊緣 = start bit 開始
     if( mChannel->GetBitState() != mIdleState )
         mChannel->AdvanceToNextEdge();
-    mChannel->AdvanceToNextEdge();
+    mChannel->AdvanceToNextEdge(); // start bit 開始
     const U64 start = mChannel->GetSampleNumber();
 
-    // 2) 驗證 start bit：中心點仍應為 start 電位，否則視為 glitch
     mChannel->AdvanceToAbsPosition( BitCenter( start, 0 ) );
     if( mChannel->GetBitState() != mStartState )
     {
-        mResults->AddMarker( mChannel->GetSampleNumber(), AnalyzerResults::ErrorDot, ch );
+        mResults->AddMarker( mChannel->GetSampleNumber(), AnalyzerResults::ErrorDot, ch ); // glitch
         return false;
     }
     mResults->AddMarker( mChannel->GetSampleNumber(), AnalyzerResults::Start, ch );
 
-    symbol.start = start;
-    symbol.value = 0;
-    symbol.flags = 0;
-
-    // 3) 資料位元
-    const U32 data_bits = mSettings->mDataBits;
-    const bool msb_first = ( mSettings->mBitOrder == 1 );
-    U32 ones = 0;
-    for( U32 i = 0; i < data_bits; i++ )
+    U32 value = 0;
+    for( U32 i = 0; i < kDataBits; i++ )
     {
         mChannel->AdvanceToAbsPosition( BitCenter( start, 1.0 + i ) );
         const U32 bit = ( ( mChannel->GetBitState() == BIT_HIGH ) != mInverted ) ? 1 : 0;
-        ones += bit;
-        if( msb_first )
-            symbol.value = ( symbol.value << 1 ) | bit;
-        else
-            symbol.value |= ( bit << i );
+        value |= ( bit << i ); // bit0 先送
         mResults->AddMarker( mChannel->GetSampleNumber(), AnalyzerResults::Dot, ch );
     }
 
-    double next_bit = 1.0 + data_bits;
-
-    // 4) Parity (選用)
-    if( mSettings->mParity != 0 )
+    symbol.flags = 0;
+    mChannel->AdvanceToAbsPosition( BitCenter( start, 1.0 + kDataBits ) );
+    if( mChannel->GetBitState() != mIdleState )
     {
-        mChannel->AdvanceToAbsPosition( BitCenter( start, next_bit ) );
-        const U32 p = ( ( mChannel->GetBitState() == BIT_HIGH ) != mInverted ) ? 1 : 0;
-        ones += p;
-        const bool even = ( ones % 2 ) == 0;
-        const bool ok = ( mSettings->mParity == 1 ) ? even : !even;
-        if( !ok )
-            symbol.flags |= SBU_FLAG_PARITY_ERROR;
-        mResults->AddMarker( mChannel->GetSampleNumber(), ok ? AnalyzerResults::Square : AnalyzerResults::ErrorSquare, ch );
-        next_bit += 1.0;
+        symbol.flags |= SB_FLAG_FRAMING_ERROR;
+        mResults->AddMarker( mChannel->GetSampleNumber(), AnalyzerResults::ErrorX, ch );
+    }
+    else
+    {
+        mResults->AddMarker( mChannel->GetSampleNumber(), AnalyzerResults::Stop, ch );
     }
 
-    // 5) Stop bit(s)：應為 idle 電位 (1.5 stop bits 時只檢查第一個完整 bit)
-    const U32 stop_checks = ( mSettings->mStopBits >= 2.0 ) ? 2 : 1;
-    for( U32 k = 0; k < stop_checks; k++ )
-    {
-        mChannel->AdvanceToAbsPosition( BitCenter( start, next_bit + k ) );
-        if( mChannel->GetBitState() != mIdleState )
-        {
-            symbol.flags |= SBU_FLAG_FRAMING_ERROR;
-            mResults->AddMarker( mChannel->GetSampleNumber(), AnalyzerResults::ErrorX, ch );
-        }
-        else
-        {
-            mResults->AddMarker( mChannel->GetSampleNumber(), AnalyzerResults::Stop, ch );
-        }
-    }
-
-    symbol.end = start + static_cast<U64>( ( next_bit + mSettings->mStopBits ) * mSamplesPerBit ) - 1;
-
-    // =========================================================================
-    // TODO(SBU): 若協議的 start/stop 不是 UART 型 (例如 Manchester 編碼、
-    //            pulse-width 編碼、多個 start bit 或特殊 sync pattern)，
-    //            整個 ReadSymbol() 改寫成你的位元解碼方式即可；
-    //            只要最後填好 symbol.value / start / end / flags，封包層不需改動。
-    // =========================================================================
+    symbol.value = static_cast<U8>( value );
+    symbol.start = start;
+    symbol.end = start + static_cast<U64>( ( 1.0 + kDataBits + kStopBits ) * mSamplesPerBit ) - 1;
     return true;
 }
 
 // =============================================================================
-//  Layer 2：封包層狀態機
+//  Layer 2：transaction 狀態機
 // =============================================================================
-void SBUAnalyzer::ResetPacket()
+void SBUAnalyzer::ResetTransaction()
 {
-    mState = mSettings->mHeaderBytes.empty() ? SBUParseState::Command : SBUParseState::Header;
-    mPendingHeader.clear();
-    mPacketStart = 0;
-
-    mCommandValue = 0;
-    mCommandReceived = 0;
-    mCommandStart = 0;
-    mCommandFlags = 0;
-
-    mPayloadLength = 0;
-    mPayloadIndex = 0;
-    mPayload.clear();
-    mChecksumData.clear();
-
-    mChecksumValue = 0;
-    mChecksumReceived = 0;
-    mChecksumStart = 0;
-    mChecksumFlags = 0;
+    mState = State::Idle;
+    mBody.clear();
 }
 
-bool SBUAnalyzer::PacketInProgress() const
+void SBUAnalyzer::ProcessSymbol( const Symbol& s )
 {
-    if( mState == SBUParseState::Header )
-        return !mPendingHeader.empty();
-    if( mState == SBUParseState::Command && mSettings->mHeaderBytes.empty() )
-        return mCommandReceived > 0;
-    return true;
-}
-
-void SBUAnalyzer::ProcessSymbol( const Symbol& symbol )
-{
-    const U8 byte = static_cast<U8>( symbol.value & 0xFF );
-    // TODO(SBU): 若 Data Bits = 9 且第 9 bit 有意義 (例如 address/data 旗標)，在這裡取 (symbol.value >> 8) & 1
-
-    const SBUChecksum::Type cs_type = static_cast<SBUChecksum::Type>( mSettings->mChecksumType );
-    const U32 cs_width = SBUChecksum::WidthInBytes( cs_type );
-
     switch( mState )
     {
-    // -------------------------------------------------------------------------
-    case SBUParseState::Header:
-    {
-        const std::vector<U8>& header = mSettings->mHeaderBytes;
-        const size_t idx = mPendingHeader.size();
-
-        if( byte == header[ idx ] )
+    case State::Idle:
+        if( s.value == SB_DLE )
         {
-            mPendingHeader.push_back( symbol );
-            if( mPendingHeader.size() == header.size() )
-            {
-                U64 value = 0;
-                U8 flags = 0;
-                for( size_t i = 0; i < mPendingHeader.size(); i++ )
-                {
-                    value = ( value << 8 ) | ( mPendingHeader[ i ].value & 0xFF );
-                    flags |= mPendingHeader[ i ].flags;
-                    if( mSettings->mChecksumIncludesHeader )
-                        mChecksumData.push_back( static_cast<U8>( mPendingHeader[ i ].value & 0xFF ) );
-                }
-                mPacketStart = mPendingHeader.front().start;
-                EmitFrame( SBU_FRAME_HEADER, mPacketStart, mPendingHeader.back().end, value, header.size(), flags );
-                mPendingHeader.clear();
-                mState = SBUParseState::Command;
-            }
-        }
-        else if( !mPendingHeader.empty() )
-        {
-            // 部分符合後失敗：把已收的當作 unknown，再用目前 byte 重新比對 header[0]
-            EmitPendingHeaderAsUnknown();
-            ProcessSymbol( symbol );
+            mDle = s;
+            mState = State::AfterDle;
         }
         else
         {
-            EmitFrame( SBU_FRAME_UNKNOWN, symbol.start, symbol.end, byte, 0, symbol.flags );
+            EmitFrame( SB_FRAME_UNKNOWN, s.start, s.end, s.value, 0, s.flags );
         }
         break;
-    }
 
-    // -------------------------------------------------------------------------
-    case SBUParseState::Command:
-    {
-        if( mCommandReceived == 0 )
+    case State::AfterDle:
+        if( s.value == SB_DLE )
         {
-            mCommandStart = symbol.start;
-            if( mSettings->mHeaderBytes.empty() )
-                mPacketStart = symbol.start;
+            // 連續 FEh：前一個視為無效，這個當新的 DLE
+            EmitFrame( SB_FRAME_UNKNOWN, mDle.start, mDle.end, mDle.value, 0, mDle.flags | SB_FLAG_PROTOCOL_ERROR );
+            mDle = s;
         }
-        mCommandValue = ( mCommandValue << 8 ) | byte; // 多 byte 時 big-endian
-        mCommandFlags |= symbol.flags;
-        mChecksumData.push_back( byte );
-        mCommandReceived++;
-
-        if( mCommandReceived >= mSettings->mCommandBytes )
+        else if( SbIsLse( s.value ) )
         {
-            EmitFrame( SBU_FRAME_COMMAND, mCommandStart, symbol.end, mCommandValue, 0, mCommandFlags );
-
-            if( mSettings->mLengthMode == 1 )
-            {
-                mState = SBUParseState::Length;
-            }
-            else
-            {
-                // =============================================================
-                // TODO(SBU): 若 payload 長度由 command 決定 (查表)，在這裡依
-                //            mCommandValue 設定 mPayloadLength
-                // =============================================================
-                mPayloadLength = mSettings->mFixedPayloadLength;
-                AfterCommandOrLength();
-            }
+            mLse = s;
+            mState = State::LtClse;
         }
-        break;
-    }
-
-    // -------------------------------------------------------------------------
-    case SBUParseState::Length:
-    {
-        mChecksumData.push_back( byte );
-        const S64 len = static_cast<S64>( byte ) + mSettings->mLengthOffset;
-        U8 flags = symbol.flags;
-
-        if( len < 0 || len > static_cast<S64>( SBU_MAX_PAYLOAD_LENGTH ) )
+        else if( SbIsAtStx( s.value ) || SbIsRtStx( s.value ) )
         {
-            flags |= SBU_FLAG_LENGTH_ERROR;
-            EmitFrame( SBU_FRAME_LENGTH, symbol.start, symbol.end, byte, 0, flags );
-            AbortPacket( symbol.end, 0 );
-            break;
+            mBody.clear();
+            mBody.push_back( s );
+            mState = State::Body;
         }
-        mPayloadLength = static_cast<U32>( len );
-        EmitFrame( SBU_FRAME_LENGTH, symbol.start, symbol.end, byte, mPayloadLength, flags );
-        AfterCommandOrLength();
-        break;
-    }
-
-    // -------------------------------------------------------------------------
-    case SBUParseState::Payload:
-    {
-        mPayload.push_back( byte );
-        mChecksumData.push_back( byte );
-        EmitFrame( SBU_FRAME_PAYLOAD, symbol.start, symbol.end, byte, mPayloadIndex, symbol.flags );
-        mPayloadIndex++;
-
-        if( mPayloadIndex >= mPayloadLength )
+        else
         {
-            if( cs_width > 0 )
-                mState = SBUParseState::Checksum;
-            else
-                FinishPacket( symbol.end );
+            // Start bits = 11b：未定義
+            EmitFrame( SB_FRAME_UNKNOWN, mDle.start, mDle.end, mDle.value, 0, mDle.flags | SB_FLAG_PROTOCOL_ERROR );
+            EmitFrame( SB_FRAME_UNKNOWN, s.start, s.end, s.value, 0, s.flags | SB_FLAG_PROTOCOL_ERROR );
+            ResetTransaction();
         }
         break;
-    }
 
-    // -------------------------------------------------------------------------
-    case SBUParseState::Checksum:
-    {
-        if( mChecksumReceived == 0 )
-            mChecksumStart = symbol.start;
-        mChecksumValue = ( mChecksumValue << 8 ) | byte; // TODO(SBU): 若 CRC16 為 little-endian，改成組合低位在前
-        mChecksumFlags |= symbol.flags;
-        mChecksumReceived++;
-
-        if( mChecksumReceived >= cs_width )
-            FinishPacket( symbol.end );
+    case State::LtClse:
+        FinishLt( s );
         break;
-    }
+
+    case State::Body:
+        if( s.value == SB_DLE )
+        {
+            mPendingDle = s;
+            mState = State::BodyAfterDle;
+        }
+        else
+        {
+            mBody.push_back( s );
+            if( mBody.size() > SB_MAX_BODY_SYMBOLS )
+                AbortTransaction( SB_FLAG_LENGTH_ERROR );
+        }
+        break;
+
+    case State::BodyAfterDle:
+        if( s.value == SB_DLE )
+        {
+            // DLE stuffing：FEh FEh → 一個資料 FEh (frame 範圍涵蓋兩個 symbol)
+            Symbol merged = s;
+            merged.start = mPendingDle.start;
+            merged.flags = static_cast<U8>( mPendingDle.flags | s.flags );
+            mBody.push_back( merged );
+            mState = State::Body;
+            if( mBody.size() > SB_MAX_BODY_SYMBOLS )
+                AbortTransaction( SB_FLAG_LENGTH_ERROR );
+        }
+        else if( s.value == SB_ETX )
+        {
+            FinishAtRt( s );
+        }
+        else
+        {
+            // FEh 後面不是 FEh 也不是 ETX：目前 transaction 不完整，
+            // 把這個 FEh 當成新 transaction 的 DLE 重新解析
+            Symbol new_dle = mPendingDle;
+            mState = State::Body; // 讓 Abort 不重複輸出 pending DLE
+            AbortTransaction( SB_FLAG_PROTOCOL_ERROR );
+            mDle = new_dle;
+            mState = State::AfterDle;
+            ProcessSymbol( s );
+        }
+        break;
     }
 }
 
-void SBUAnalyzer::AfterCommandOrLength()
+void SBUAnalyzer::FinishLt( const Symbol& clse )
 {
-    mPayloadIndex = 0;
-    mPayload.clear();
+    const U8 expected = static_cast<U8>( ~mLse.value );
+    U8 clse_flags = clse.flags;
+    if( clse.value != expected )
+        clse_flags |= SB_FLAG_CRC_ERROR;
 
-    if( mPayloadLength > 0 )
-    {
-        mState = SBUParseState::Payload;
-        return;
-    }
-
-    // 沒有 payload：直接進 checksum 或結束
-    const SBUChecksum::Type cs_type = static_cast<SBUChecksum::Type>( mSettings->mChecksumType );
-    if( SBUChecksum::WidthInBytes( cs_type ) > 0 )
-        mState = SBUParseState::Checksum;
-    else
-        FinishPacket( mLastFrameEnd );
-}
-
-void SBUAnalyzer::FinishPacket( U64 last_sample )
-{
-    const SBUChecksum::Type cs_type = static_cast<SBUChecksum::Type>( mSettings->mChecksumType );
-    bool checksum_ok = true;
-
-    if( SBUChecksum::WidthInBytes( cs_type ) > 0 )
-    {
-        const U64 calculated = SBUChecksum::Compute( cs_type, mChecksumData );
-        U8 flags = mChecksumFlags;
-        checksum_ok = ( calculated == mChecksumValue );
-        if( !checksum_ok )
-            flags |= SBU_FLAG_CHECKSUM_ERROR;
-        EmitFrame( SBU_FRAME_CHECKSUM, mChecksumStart, last_sample, mChecksumValue, calculated, flags );
-    }
-
-    OnPacketComplete( checksum_ok );
+    EmitFrame( SB_FRAME_DLE, mDle.start, mDle.end, mDle.value, 0, mDle.flags );
+    EmitFrame( SB_FRAME_LSE, mLse.start, mLse.end, mLse.value, 0, mLse.flags );
+    EmitFrame( SB_FRAME_CLSE, clse.start, clse.end, clse.value, mLse.value, clse_flags );
 
     mResults->CommitPacketAndStartNewPacket();
-    ResetPacket();
+    ResetTransaction();
 }
 
-void SBUAnalyzer::OnPacketComplete( bool checksum_ok )
+void SBUAnalyzer::FinishAtRt( const Symbol& etx )
+{
+    const U8 stx = mBody[ 0 ].value;
+    const size_t n = mBody.size();
+    const bool has_crc = ( n >= 3 );
+    const size_t data_begin = 1;
+    const size_t data_end = has_crc ? n - 2 : n; // [data_begin, data_end)
+    const size_t data_count = data_end - data_begin;
+
+    // ---- CRC：STX + data ----
+    std::vector<U8> crc_input;
+    std::vector<U8> data;
+    for( size_t i = 0; i < data_end; i++ )
+    {
+        crc_input.push_back( mBody[ i ].value );
+        if( i >= data_begin )
+            data.push_back( mBody[ i ].value );
+    }
+    const U16 calc = SBUChecksum::Usb4Crc16( crc_input.data(), crc_input.size() );
+    U16 recv = 0;
+    bool crc_ok = false;
+    if( has_crc )
+    {
+        recv = static_cast<U16>( mBody[ n - 2 ].value | ( mBody[ n - 1 ].value << 8 ) ); // LCRC 先
+        crc_ok = ( recv == calc );
+    }
+
+    EmitFrame( SB_FRAME_DLE, mDle.start, mDle.end, mDle.value, 0, mDle.flags );
+    EmitFrame( SB_FRAME_STX, mBody[ 0 ].start, mBody[ 0 ].end, stx, 0, mBody[ 0 ].flags );
+
+    if( SbIsBroadcastRt( stx ) )
+    {
+        // Broadcast RT：2 個 link parameter bytes (Table 4-5)
+        for( size_t i = data_begin; i < data_end; i++ )
+        {
+            U8 f = mBody[ i ].flags;
+            if( data_count != 2 )
+                f |= SB_FLAG_LENGTH_ERROR;
+            EmitFrame( SB_FRAME_RT_PARAM, mBody[ i ].start, mBody[ i ].end, mBody[ i ].value, i - data_begin, f );
+        }
+    }
+    else
+    {
+        // AT / Addressed RT：REG | LEN/WnR | data (Table 4-12 / 4-13)
+        U8 reg = 0;
+        if( data_count >= 1 )
+        {
+            reg = mBody[ data_begin ].value;
+            EmitFrame( SB_FRAME_REG, mBody[ data_begin ].start, mBody[ data_begin ].end, reg, 0, mBody[ data_begin ].flags );
+        }
+        if( data_count >= 2 )
+        {
+            const Symbol& lsym = mBody[ data_begin + 1 ];
+            const U32 len = SbLen( lsym.value );
+            const bool write = SbIsWrite( lsym.value );
+            const bool cmd = SbIsCommand( stx );
+            // 預期 payload 長度：寫入命令 = LEN；讀取命令 = 0；讀取回應 = LEN；寫入回應 = 1 (結果碼)
+            const size_t expected = cmd ? ( write ? len : 0 ) : ( write ? 1 : len );
+            const size_t actual = data_count - 2;
+
+            U8 f = lsym.flags;
+            if( actual != expected || len > 64 )
+                f |= SB_FLAG_LENGTH_ERROR;
+            EmitFrame( SB_FRAME_LEN, lsym.start, lsym.end, lsym.value, stx, f );
+
+            const bool is_result = ( !cmd && write && actual == 1 );
+            for( size_t i = data_begin + 2; i < data_end; i++ )
+            {
+                const U64 index = i - ( data_begin + 2 );
+                if( is_result )
+                    EmitFrame( SB_FRAME_RESULT, mBody[ i ].start, mBody[ i ].end, mBody[ i ].value, 0, mBody[ i ].flags );
+                else
+                    EmitFrame( SB_FRAME_DATA, mBody[ i ].start, mBody[ i ].end, mBody[ i ].value, index | ( static_cast<U64>( reg ) << 8 ),
+                               mBody[ i ].flags );
+            }
+        }
+    }
+
+    if( has_crc )
+    {
+        U8 f = static_cast<U8>( mBody[ n - 2 ].flags | mBody[ n - 1 ].flags );
+        if( !crc_ok )
+            f |= SB_FLAG_CRC_ERROR;
+        EmitFrame( SB_FRAME_CRC, mBody[ n - 2 ].start, mBody[ n - 1 ].end, recv, calc, f );
+    }
+
+    U8 end_flags = static_cast<U8>( mPendingDle.flags | etx.flags );
+    if( !has_crc )
+        end_flags |= SB_FLAG_LENGTH_ERROR; // 規格：沒有 data/CRC 的 transaction 會被丟棄
+    EmitFrame( SB_FRAME_END, mPendingDle.start, etx.end, SB_ETX, 0, end_flags );
+
+    OnTransactionComplete( stx, data, crc_ok );
+
+    mResults->CommitPacketAndStartNewPacket();
+    ResetTransaction();
+}
+
+void SBUAnalyzer::OnTransactionComplete( U8 stx, const std::vector<U8>& data, bool crc_ok )
 {
     // =========================================================================
-    // TODO(SBU): 完整封包收齊後的協議語意解析 (選用)
-    //   可用變數：mCommandValue, mPayload (std::vector<U8>), checksum_ok,
-    //             mPacketStart, mLastFrameEnd
-    //   例如：依 command 把 payload 解成暫存器位址/值，再用 FrameV2 輸出
-    //   (注意：FrameV2 時間範圍需在最後一個 frame 之後，或改在 HLA 中做)
+    // TODO(SBU): 完整 transaction 收齊後的進一步解析 (選用)
+    //   例如：配對 SBTX 的 command 與 SBRX 的 response、解析 Link Configuration
+    //   各 bit 的意義、追蹤 Opcode (FourCC) 寫入序列等。
+    //   data = REG, LEN/WnR, payload... (已去除 stuffing，不含 CRC)
     // =========================================================================
-    (void)checksum_ok;
+    (void)stx;
+    (void)data;
+    (void)crc_ok;
 }
 
-void SBUAnalyzer::AbortPacket( U64 at_sample, U8 reason_flag )
+void SBUAnalyzer::AbortTransaction( U8 reason_flag )
 {
-    const U8 err = reason_flag;
+    const U8 err = static_cast<U8>( reason_flag | SB_FLAG_PROTOCOL_ERROR );
+    U64 last_end = mLastSymbolEnd;
 
-    if( mState == SBUParseState::Header )
+    if( mState != State::Idle )
+        EmitFrame( SB_FRAME_UNKNOWN, mDle.start, mDle.end, mDle.value, 0, mDle.flags | err );
+    if( mState == State::LtClse )
+        EmitFrame( SB_FRAME_UNKNOWN, mLse.start, mLse.end, mLse.value, 0, mLse.flags | err );
+    if( mState == State::Body || mState == State::BodyAfterDle )
     {
-        EmitPendingHeaderAsUnknown();
+        for( size_t i = 0; i < mBody.size(); i++ )
+            EmitFrame( SB_FRAME_UNKNOWN, mBody[ i ].start, mBody[ i ].end, mBody[ i ].value, 0, mBody[ i ].flags | err );
     }
-    else if( mState == SBUParseState::Command && mCommandReceived > 0 )
-    {
-        // 未收齊的 command
-        EmitFrame( SBU_FRAME_COMMAND, mCommandStart, mLastSymbolEnd, mCommandValue, 0, mCommandFlags | err );
-    }
-    else if( mState == SBUParseState::Checksum && mChecksumReceived > 0 )
-    {
-        EmitFrame( SBU_FRAME_CHECKSUM, mChecksumStart, mLastSymbolEnd, mChecksumValue, 0, mChecksumFlags | err | SBU_FLAG_CHECKSUM_ERROR );
-    }
+    if( mState == State::BodyAfterDle )
+        EmitFrame( SB_FRAME_UNKNOWN, mPendingDle.start, mPendingDle.end, mPendingDle.value, 0, mPendingDle.flags | err );
 
-    mResults->AddMarker( at_sample, AnalyzerResults::ErrorX, mSettings->mInputChannel );
-
-    if( mState != SBUParseState::Header )
-        mResults->CommitPacketAndStartNewPacket(); // 未完成的封包仍分組，方便在 Data Table 找到
-    ResetPacket();
-}
-
-void SBUAnalyzer::EmitPendingHeaderAsUnknown()
-{
-    for( size_t i = 0; i < mPendingHeader.size(); i++ )
+    if( mState != State::Idle )
     {
-        const Symbol& s = mPendingHeader[ i ];
-        EmitFrame( SBU_FRAME_UNKNOWN, s.start, s.end, s.value & 0xFF, 0, s.flags );
+        mResults->AddMarker( last_end, AnalyzerResults::ErrorX, mSettings->mInputChannel );
+        mResults->CommitPacketAndStartNewPacket();
     }
-    mPendingHeader.clear();
+    ResetTransaction();
 }
 
 // =============================================================================
-//  輸出 Frame (bubble) + FrameV2 (Data Table)
+//  Frame + FrameV2 輸出
 // =============================================================================
 void SBUAnalyzer::EmitFrame( SBUFrameType type, U64 start, U64 end, U64 data1, U64 data2, U8 flags )
 {
-    // frame 不可重疊：必要時往後推
     if( mLastFrameEnd != 0 && start <= mLastFrameEnd )
         start = mLastFrameEnd + 1;
     if( end < start )
@@ -477,60 +410,96 @@ void SBUAnalyzer::EmitFrame( SBUFrameType type, U64 start, U64 end, U64 data1, U
     frame.mData2 = data2;
     frame.mType = static_cast<U8>( type );
     frame.mFlags = flags;
-    if( flags & kErrorFlagsMask )
+    if( flags & SB_ERROR_FLAGS_MASK )
         frame.mFlags |= DISPLAY_AS_ERROR_FLAG;
-    else if( type == SBU_FRAME_UNKNOWN )
+    else if( type == SB_FRAME_UNKNOWN )
         frame.mFlags |= DISPLAY_AS_WARNING_FLAG;
     mResults->AddFrame( frame );
 
-    // ---- FrameV2：Logic 2 Data Table 每一列 / HLA 的輸入 ----
+    // FrameV2：Data Table 欄位
     FrameV2 v2;
     const char* type_name = "unknown";
+    const U8 b = static_cast<U8>( data1 );
     switch( type )
     {
-    case SBU_FRAME_HEADER:
-        type_name = "header";
-        v2.AddInteger( "value", static_cast<S64>( data1 ) );
+    case SB_FRAME_DLE:
+        type_name = "DLE";
         break;
-    case SBU_FRAME_COMMAND:
-        type_name = "command";
-        v2.AddInteger( "command", static_cast<S64>( data1 ) );
-        // TODO(SBU): v2.AddString( "name", SBUAnalyzerResults::CommandName( data1 ) );
+    case SB_FRAME_STX:
+        type_name = "STX";
+        v2.AddByte( "stx", b );
+        v2.AddString( "transaction", SbIsAtStx( b ) ? "AT" : ( SbIsBroadcastRt( b ) ? "RT broadcast" : "RT addressed" ) );
+        v2.AddString( "direction", SbIsCommand( b ) ? "command" : "response" );
+        if( SbIsRtStx( b ) && !SbIsBroadcastRt( b ) )
+            v2.AddInteger( "rt_index", SbRtIndex( b ) );
         break;
-    case SBU_FRAME_LENGTH:
-        type_name = "length";
-        v2.AddInteger( "length_field", static_cast<S64>( data1 ) );
-        v2.AddInteger( "payload_length", static_cast<S64>( data2 ) );
+    case SB_FRAME_LSE:
+        type_name = "LSE";
+        v2.AddByte( "lse", b );
+        v2.AddString( "event", SbLseName( b ) );
+        v2.AddInteger( "lane", SbLseLane( b ) );
         break;
-    case SBU_FRAME_PAYLOAD:
-        type_name = "payload";
-        v2.AddInteger( "index", static_cast<S64>( data2 ) );
-        v2.AddByte( "data", static_cast<U8>( data1 ) );
+    case SB_FRAME_CLSE:
+        type_name = "CLSE";
+        v2.AddByte( "clse", b );
+        v2.AddBoolean( "ok", ( flags & SB_FLAG_CRC_ERROR ) == 0 );
         break;
-    case SBU_FRAME_CHECKSUM:
-        type_name = "checksum";
-        v2.AddInteger( "received", static_cast<S64>( data1 ) );
-        v2.AddInteger( "calculated", static_cast<S64>( data2 ) );
-        v2.AddBoolean( "ok", ( flags & SBU_FLAG_CHECKSUM_ERROR ) == 0 );
-        break;
-    case SBU_FRAME_UNKNOWN:
-        type_name = "unknown";
-        v2.AddByte( "data", static_cast<U8>( data1 ) );
+    case SB_FRAME_REG:
+    {
+        type_name = "REG";
+        v2.AddByte( "reg", b );
+        const char* name = SBUChecksum::RegisterName( b );
+        if( name )
+            v2.AddString( "name", name );
         break;
     }
-    if( flags & kErrorFlagsMask )
+    case SB_FRAME_LEN:
+        type_name = "LEN";
+        v2.AddInteger( "len", SbLen( b ) );
+        v2.AddString( "access", SbIsWrite( b ) ? "write" : "read" );
+        break;
+    case SB_FRAME_DATA:
+        type_name = "DATA";
+        v2.AddInteger( "index", static_cast<S64>( data2 & 0xFF ) );
+        v2.AddByte( "data", b );
+        break;
+    case SB_FRAME_RESULT:
+        type_name = "RESULT";
+        v2.AddByte( "data", b );
+        v2.AddString( "result", b == 0x00 ? "SUCCESS" : ( b == 0x01 ? "ERROR" : "RESERVED" ) );
+        break;
+    case SB_FRAME_RT_PARAM:
+        type_name = "RT_PARAM";
+        v2.AddInteger( "index", static_cast<S64>( data2 ) );
+        v2.AddByte( "data", b );
+        break;
+    case SB_FRAME_CRC:
+        type_name = "CRC";
+        v2.AddInteger( "received", static_cast<S64>( data1 ) );
+        v2.AddInteger( "calculated", static_cast<S64>( data2 ) );
+        v2.AddBoolean( "ok", ( flags & SB_FLAG_CRC_ERROR ) == 0 );
+        break;
+    case SB_FRAME_END:
+        type_name = "ETX";
+        break;
+    case SB_FRAME_UNKNOWN:
+        type_name = "unknown";
+        v2.AddByte( "data", b );
+        break;
+    }
+    if( flags & SB_ERROR_FLAGS_MASK )
     {
         std::string err;
-        if( flags & SBU_FLAG_FRAMING_ERROR )
+        if( flags & SB_FLAG_FRAMING_ERROR )
             err += "framing ";
-        if( flags & SBU_FLAG_PARITY_ERROR )
-            err += "parity ";
-        if( flags & SBU_FLAG_CHECKSUM_ERROR )
-            err += "checksum ";
-        if( flags & SBU_FLAG_TIMEOUT )
+        if( flags & SB_FLAG_CRC_ERROR )
+            err += "crc ";
+        if( flags & SB_FLAG_TIMEOUT )
             err += "timeout ";
-        if( flags & SBU_FLAG_LENGTH_ERROR )
+        if( flags & SB_FLAG_LENGTH_ERROR )
             err += "length ";
+        if( flags & SB_FLAG_PROTOCOL_ERROR )
+            err += "protocol ";
         v2.AddString( "error", err.c_str() );
     }
     mResults->AddFrameV2( v2, type_name, start, end );
@@ -539,7 +508,7 @@ void SBUAnalyzer::EmitFrame( SBUFrameType type, U64 start, U64 end, U64 data1, U
 }
 
 // =============================================================================
-//  Simulation / 其他必要介面
+//  其他介面
 // =============================================================================
 U32 SBUAnalyzer::GenerateSimulationData( U64 minimum_sample_index, U32 device_sample_rate,
                                          SimulationChannelDescriptor** simulation_channels )
@@ -554,7 +523,6 @@ U32 SBUAnalyzer::GenerateSimulationData( U64 minimum_sample_index, U32 device_sa
 
 U32 SBUAnalyzer::GetMinimumSampleRateHz()
 {
-    // 至少 4 倍 bit rate (建議實際擷取用 >= 8 倍)
     return mSettings->mBitRate * 4;
 }
 
@@ -568,7 +536,6 @@ bool SBUAnalyzer::NeedsRerun()
     return false;
 }
 
-// ---- Plugin 匯出函式 ----
 const char* GetAnalyzerName()
 {
     return kAnalyzerName;

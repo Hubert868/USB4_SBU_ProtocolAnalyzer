@@ -6,7 +6,6 @@
 
 #include <AnalyzerHelpers.h>
 #include <fstream>
-#include <sstream>
 
 SBUAnalyzerResults::SBUAnalyzerResults( SBUAnalyzer* analyzer, SBUAnalyzerSettings* settings )
     : AnalyzerResults(), mSettings( settings ), mAnalyzer( analyzer )
@@ -18,160 +17,215 @@ SBUAnalyzerResults::~SBUAnalyzerResults()
 }
 
 // =============================================================================
-//  Command 名稱表
-// =============================================================================
-const char* SBUAnalyzerResults::CommandName( U64 command )
-{
-    // =========================================================================
-    // TODO(SBU): 依協議規格填入 command 對照
-    // =========================================================================
-    switch( command )
-    {
-    // case 0x01: return "READ";
-    // case 0x02: return "WRITE";
-    // case 0x10: return "STATUS";
-    default:
-        return NULL; // NULL = 不顯示名稱
-    }
-}
-
-// =============================================================================
 //  小工具
 // =============================================================================
-U32 SBUAnalyzerResults::FieldBitWidth( const Frame& frame ) const
-{
-    switch( frame.mType )
-    {
-    case SBU_FRAME_HEADER:
-        return static_cast<U32>( frame.mData2 ) * 8; // mData2 = header byte 數
-    case SBU_FRAME_COMMAND:
-        return mSettings->mCommandBytes * 8;
-    case SBU_FRAME_CHECKSUM:
-    {
-        U32 w = SBUChecksum::WidthInBytes( static_cast<SBUChecksum::Type>( mSettings->mChecksumType ) );
-        return ( w == 0 ? 1 : w ) * 8;
-    }
-    default:
-        return 8;
-    }
-}
-
-std::string SBUAnalyzerResults::FormatValue( U64 value, DisplayBase base, U32 bits ) const
+std::string SBUAnalyzerResults::Num( U64 value, DisplayBase base, U32 bits ) const
 {
     char buf[ 128 ];
     AnalyzerHelpers::GetNumberString( value, base, bits, buf, sizeof( buf ) );
     return std::string( buf );
 }
 
-std::string SBUAnalyzerResults::FieldName( const Frame& frame ) const
+static std::string Dec( U64 v )
 {
-    switch( frame.mType )
-    {
-    case SBU_FRAME_HEADER:
-        return "Header";
-    case SBU_FRAME_COMMAND:
-        return "Command";
-    case SBU_FRAME_LENGTH:
-        return "Length";
-    case SBU_FRAME_PAYLOAD:
-        return "Payload";
-    case SBU_FRAME_CHECKSUM:
-        return "Checksum";
-    default:
-        return "Unknown";
-    }
+    return std::to_string( static_cast<unsigned long long>( v ) );
 }
 
 std::string SBUAnalyzerResults::ErrorSuffix( const Frame& frame ) const
 {
     std::string s;
-    if( frame.mFlags & SBU_FLAG_FRAMING_ERROR )
+    if( frame.mFlags & SB_FLAG_FRAMING_ERROR )
         s += " [Framing Err]";
-    if( frame.mFlags & SBU_FLAG_PARITY_ERROR )
-        s += " [Parity Err]";
-    if( frame.mFlags & SBU_FLAG_TIMEOUT )
+    if( frame.mFlags & SB_FLAG_TIMEOUT )
         s += " [Timeout]";
-    if( frame.mFlags & SBU_FLAG_LENGTH_ERROR )
+    if( frame.mFlags & SB_FLAG_LENGTH_ERROR )
         s += " [Length Err]";
+    if( frame.mFlags & SB_FLAG_PROTOCOL_ERROR )
+        s += " [Protocol Err]";
+    return s;
+}
+
+std::string SBUAnalyzerResults::FieldName( const Frame& frame ) const
+{
+    switch( frame.mType )
+    {
+    case SB_FRAME_DLE:
+        return "DLE";
+    case SB_FRAME_STX:
+        return "STX";
+    case SB_FRAME_LSE:
+        return "LSE";
+    case SB_FRAME_CLSE:
+        return "CLSE";
+    case SB_FRAME_REG:
+        return "REG";
+    case SB_FRAME_LEN:
+        return "LEN";
+    case SB_FRAME_DATA:
+        return "DATA";
+    case SB_FRAME_RESULT:
+        return "RESULT";
+    case SB_FRAME_RT_PARAM:
+        return "RT_PARAM";
+    case SB_FRAME_CRC:
+        return "CRC";
+    case SB_FRAME_END:
+        return "ETX";
+    default:
+        return "UNKNOWN";
+    }
+}
+
+static std::string StxText( U8 stx )
+{
+    std::string dir = SbIsCommand( stx ) ? "Cmd" : "Rsp";
+    if( SbIsAtStx( stx ) )
+        return "AT " + dir;
+    if( SbIsBroadcastRt( stx ) )
+        return "RT Broadcast";
+    return "RT[" + Dec( SbRtIndex( stx ) ) + "] " + dir;
+}
+
+// =============================================================================
+//  各欄位文字 (短 → 長)
+// =============================================================================
+std::vector<std::string> SBUAnalyzerResults::Describe( const Frame& f, DisplayBase base ) const
+{
+    std::vector<std::string> s;
+    const U8 b = static_cast<U8>( f.mData1 );
+    const std::string v = Num( b, base, 8 );
+    const std::string err = ErrorSuffix( f );
+
+    switch( f.mType )
+    {
+    case SB_FRAME_DLE:
+        s.push_back( "D" );
+        s.push_back( "DLE" );
+        s.push_back( "DLE (" + v + ")" + err );
+        break;
+
+    case SB_FRAME_STX:
+    {
+        const std::string t = StxText( b );
+        s.push_back( "S" );
+        s.push_back( t );
+        s.push_back( "STX: " + t + " (" + v + ")" + err );
+        break;
+    }
+
+    case SB_FRAME_LSE:
+    {
+        const std::string name = SbLseName( b );
+        const std::string lane = "L" + Dec( SbLseLane( b ) );
+        s.push_back( "LT" );
+        s.push_back( name );
+        s.push_back( name + " " + lane );
+        s.push_back( "LSE: " + name + " Lane " + Dec( SbLseLane( b ) ) + " (" + v + ")" + err );
+        break;
+    }
+
+    case SB_FRAME_CLSE:
+    {
+        const bool ok = ( f.mFlags & SB_FLAG_CRC_ERROR ) == 0;
+        s.push_back( ok ? "C" : "C!" );
+        s.push_back( ok ? "CLSE OK" : "CLSE ERR" );
+        s.push_back( std::string( "CLSE: " ) + v + ( ok ? " (OK)" : " (ERR, expect " + Num( static_cast<U8>( ~f.mData2 ), base, 8 ) + ")" ) + err );
+        break;
+    }
+
+    case SB_FRAME_REG:
+    {
+        const char* name = SBUChecksum::RegisterName( b );
+        s.push_back( "R" );
+        s.push_back( "REG " + v );
+        if( name )
+            s.push_back( "REG " + v + " " + name + err );
+        else
+            s.push_back( "REG " + v + " (Undefined)" + err );
+        break;
+    }
+
+    case SB_FRAME_LEN:
+    {
+        const std::string len = Dec( SbLen( b ) );
+        const bool wr = SbIsWrite( b );
+        s.push_back( wr ? "W" : "R" );
+        s.push_back( std::string( wr ? "Wr " : "Rd " ) + len );
+        s.push_back( "LEN " + len + ( wr ? ", Write" : ", Read" ) + err );
+        break;
+    }
+
+    case SB_FRAME_DATA:
+    {
+        const std::string idx = Dec( f.mData2 & 0xFF );
+        const U8 reg = static_cast<U8>( ( f.mData2 >> 8 ) & 0xFF );
+        std::string full = "Data[" + idx + "]: " + v;
+        // Opcode / Metadata 為 FourCC ASCII，可列印時附上字元
+        if( ( reg == 0x08 ) && b >= 0x20 && b < 0x7F )
+            full += std::string( " '" ) + static_cast<char>( b ) + "'";
+        s.push_back( v );
+        s.push_back( "D" + idx + " " + v );
+        s.push_back( full + err );
+        break;
+    }
+
+    case SB_FRAME_RESULT:
+    {
+        const char* r = ( b == 0x00 ) ? "SUCCESS" : ( b == 0x01 ? "ERROR" : "RESERVED" );
+        s.push_back( b == 0x00 ? "OK" : "ERR" );
+        s.push_back( r );
+        s.push_back( std::string( "Result: " ) + r + " (" + v + ")" + err );
+        break;
+    }
+
+    case SB_FRAME_RT_PARAM:
+    {
+        const std::string idx = Dec( f.mData2 );
+        s.push_back( v );
+        s.push_back( "P" + idx + " " + v );
+        s.push_back( "RT Param[" + idx + "]: " + v + err );
+        break;
+    }
+
+    case SB_FRAME_CRC:
+    {
+        const bool ok = ( f.mFlags & SB_FLAG_CRC_ERROR ) == 0;
+        const std::string rv = Num( f.mData1, base, 16 );
+        s.push_back( ok ? "CRC" : "CRC!" );
+        s.push_back( ok ? "CRC OK" : "CRC ERR" );
+        s.push_back( "CRC " + rv + ( ok ? " OK" : " ERR" ) );
+        if( ok )
+            s.push_back( "CRC: " + rv + " (OK)" + err );
+        else
+            s.push_back( "CRC: " + rv + " (ERR, calc " + Num( f.mData2, base, 16 ) + ")" + err );
+        break;
+    }
+
+    case SB_FRAME_END:
+        s.push_back( "E" );
+        s.push_back( "ETX" );
+        s.push_back( "DLE ETX" + err );
+        break;
+
+    default:
+        s.push_back( "?" );
+        s.push_back( v );
+        s.push_back( "Unknown: " + v + err );
+        break;
+    }
     return s;
 }
 
 // =============================================================================
-//  Bubble text：由短到長加入，Logic 依縮放挑選
+//  Bubble
 // =============================================================================
 void SBUAnalyzerResults::GenerateBubbleText( U64 frame_index, Channel& /*channel*/, DisplayBase display_base )
 {
     ClearResultStrings();
     Frame frame = GetFrame( frame_index );
-
-    const std::string value = FormatValue( frame.mData1, display_base, FieldBitWidth( frame ) );
-    const std::string err = ErrorSuffix( frame );
-
-    switch( frame.mType )
-    {
-    case SBU_FRAME_HEADER:
-        AddResultString( "H" );
-        AddResultString( "HDR" );
-        AddResultString( "HDR ", value.c_str() );
-        AddResultString( "Header: ", value.c_str(), err.c_str() );
-        break;
-
-    case SBU_FRAME_COMMAND:
-    {
-        const char* name = CommandName( frame.mData1 );
-        AddResultString( "C" );
-        AddResultString( "CMD ", value.c_str() );
-        if( name )
-        {
-            AddResultString( "CMD ", value.c_str(), " (", name, ")" );
-            AddResultString( "Command: ", value.c_str(), " (", name, ")", err.c_str() );
-        }
-        else
-        {
-            AddResultString( "Command: ", value.c_str(), err.c_str() );
-        }
-        break;
-    }
-
-    case SBU_FRAME_LENGTH:
-    {
-        // 長度用十進位比較直覺
-        const std::string len = FormatValue( frame.mData2, Decimal, 16 );
-        AddResultString( "L" );
-        AddResultString( "LEN ", value.c_str() );
-        AddResultString( "Length: ", value.c_str(), " (", len.c_str(), " B)", err.c_str() );
-        break;
-    }
-
-    case SBU_FRAME_PAYLOAD:
-    {
-        const std::string idx = FormatValue( frame.mData2, Decimal, 16 );
-        AddResultString( value.c_str() );
-        AddResultString( "D", idx.c_str(), " ", value.c_str() );
-        AddResultString( "Payload[", idx.c_str(), "]: ", value.c_str(), err.c_str() );
-        break;
-    }
-
-    case SBU_FRAME_CHECKSUM:
-    {
-        const bool ok = ( frame.mFlags & SBU_FLAG_CHECKSUM_ERROR ) == 0;
-        const std::string calc = FormatValue( frame.mData2, display_base, FieldBitWidth( frame ) );
-        AddResultString( ok ? "CS" : "CS!" );
-        AddResultString( "CS ", ok ? "OK" : "ERR" );
-        AddResultString( "CS ", value.c_str(), ok ? " OK" : " ERR" );
-        if( ok )
-            AddResultString( "Checksum: ", value.c_str(), " (OK)", err.c_str() );
-        else
-            AddResultString( "Checksum: ", value.c_str(), " (ERR, calc ", calc.c_str(), ")", err.c_str() );
-        break;
-    }
-
-    default: // Unknown
-        AddResultString( "?" );
-        AddResultString( value.c_str() );
-        AddResultString( "Unknown: ", value.c_str(), err.c_str() );
-        break;
-    }
+    std::vector<std::string> strs = Describe( frame, display_base );
+    for( size_t i = 0; i < strs.size(); i++ )
+        AddResultString( strs[ i ].c_str() );
 }
 
 // =============================================================================
@@ -184,7 +238,7 @@ void SBUAnalyzerResults::GenerateExportFile( const char* file, DisplayBase displ
     const U64 trigger_sample = mAnalyzer->GetTriggerSample();
     const U32 sample_rate = mAnalyzer->GetSampleRate();
 
-    out << "Time [s],Packet ID,Field,Index,Value,Calculated,Errors" << std::endl;
+    out << "Time [s],Transaction ID,Field,Value,Description,Errors" << std::endl;
 
     const U64 num_frames = GetNumFrames();
     for( U64 i = 0; i < num_frames; i++ )
@@ -195,42 +249,43 @@ void SBUAnalyzerResults::GenerateExportFile( const char* file, DisplayBase displ
         AnalyzerHelpers::GetTimeString( frame.mStartingSampleInclusive, trigger_sample, sample_rate, time_str, sizeof( time_str ) );
 
         const U64 packet_id = GetPacketContainingFrameSequential( i );
-        const U32 bits = FieldBitWidth( frame );
+        const U32 bits = ( frame.mType == SB_FRAME_CRC ) ? 16 : 8;
+        std::vector<std::string> d = Describe( frame, display_base );
+
+        std::string errors;
+        if( frame.mFlags & SB_FLAG_FRAMING_ERROR )
+            errors += "framing ";
+        if( frame.mFlags & SB_FLAG_CRC_ERROR )
+            errors += "crc ";
+        if( frame.mFlags & SB_FLAG_TIMEOUT )
+            errors += "timeout ";
+        if( frame.mFlags & SB_FLAG_LENGTH_ERROR )
+            errors += "length ";
+        if( frame.mFlags & SB_FLAG_PROTOCOL_ERROR )
+            errors += "protocol ";
 
         out << time_str << ",";
         if( packet_id != INVALID_RESULT_INDEX )
             out << packet_id;
-        out << "," << FieldName( frame ) << ",";
-        if( frame.mType == SBU_FRAME_PAYLOAD )
-            out << frame.mData2;
-        out << "," << FormatValue( frame.mData1, display_base, bits ) << ",";
-        if( frame.mType == SBU_FRAME_CHECKSUM )
-            out << FormatValue( frame.mData2, display_base, bits );
-        out << ",";
-        std::string err = ErrorSuffix( frame );
-        if( frame.mFlags & SBU_FLAG_CHECKSUM_ERROR )
-            err += " [Checksum Err]";
-        out << err << std::endl;
+        out << "," << FieldName( frame ) << "," << Num( frame.mData1, display_base, bits ) << ",\"" << d.back() << "\"," << errors
+            << std::endl;
 
         if( UpdateExportProgressAndCheckForCancel( i, num_frames ) )
             return;
     }
-
     UpdateExportProgressAndCheckForCancel( num_frames, num_frames );
 }
 
 // =============================================================================
-//  表格文字 (Logic 1.x 搜尋列 / 部分 Logic 2 版本使用)
+//  表格文字
 // =============================================================================
 void SBUAnalyzerResults::GenerateFrameTabularText( U64 frame_index, DisplayBase display_base )
 {
 #ifdef SUPPORTS_PROTOCOL_SEARCH
     Frame frame = GetFrame( frame_index );
     ClearTabularText();
-    const std::string value = FormatValue( frame.mData1, display_base, FieldBitWidth( frame ) );
-    const std::string name = FieldName( frame );
-    const std::string err = ErrorSuffix( frame );
-    AddTabularText( name.c_str(), ": ", value.c_str(), err.c_str() );
+    std::vector<std::string> d = Describe( frame, display_base );
+    AddTabularText( d.back().c_str() );
 #else
     (void)frame_index;
     (void)display_base;
@@ -239,10 +294,8 @@ void SBUAnalyzerResults::GenerateFrameTabularText( U64 frame_index, DisplayBase 
 
 void SBUAnalyzerResults::GeneratePacketTabularText( U64 /*packet_id*/, DisplayBase /*display_base*/ )
 {
-    // 未使用 (Saleae 尚未支援)
 }
 
 void SBUAnalyzerResults::GenerateTransactionTabularText( U64 /*transaction_id*/, DisplayBase /*display_base*/ )
 {
-    // 未使用 (Saleae 尚未支援)
 }
