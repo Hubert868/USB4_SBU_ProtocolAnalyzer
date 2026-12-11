@@ -2,6 +2,7 @@
 #include "SBUAnalyzer.h"
 #include "SBUAnalyzerSettings.h"
 #include "SBUChecksum.h"
+#include "SBURegisters.h"
 #include "SBUTypes.h"
 
 #include <AnalyzerHelpers.h>
@@ -163,9 +164,21 @@ std::vector<std::string> SBUAnalyzerResults::Describe( const Frame& f, DisplayBa
         // Opcode / Metadata 為 FourCC ASCII，可列印時附上字元
         if( ( reg == 0x08 ) && b >= 0x20 && b < 0x7F )
             full += std::string( " '" ) + static_cast<char>( b ) + "'";
+        const U32 byte_index = static_cast<U32>( f.mData2 & 0xFF );
+        const std::string brief = SBURegisters::DecodeRegisterByte( reg, byte_index, b, false );
+        const std::string detail = SBURegisters::DecodeRegisterByte( reg, byte_index, b, true );
         s.push_back( v );
         s.push_back( "D" + idx + " " + v );
-        s.push_back( full + err );
+        if( !brief.empty() )
+        {
+            s.push_back( v + " " + brief );
+            s.push_back( full + " (" + brief + ")" + err );
+            s.push_back( full + " (" + detail + ")" + err );
+        }
+        else
+        {
+            s.push_back( full + err );
+        }
         break;
     }
 

@@ -18,6 +18,11 @@
 - **長度檢查**：寫入命令的資料長度要等於 LEN；讀取回應的資料長度要等於 LEN；寫入回應固定 1 byte 結果碼（00h SUCCESS / 01h ERROR）
 - **暫存器名稱**：Vendor ID (00h)、Product ID (01h)、Opcode (08h)、Metadata (09h)、Link Configuration (0Ch)、TxFFE (0Dh)、SB Channel Version (0Fh)、Data (12h)
 - Opcode 暫存器的資料以 FourCC 編碼，可列印的 byte 會一併顯示 ASCII 字元
+- **暫存器欄位解析**（USB4 4.1.1.3.3），讀取回應與寫入命令的資料都會顯示：
+  - Link Configuration (0Ch)：Byte 0 Enabling Decision L0/L1；Byte 1 Enabling Request L0/L1、Bonding、Gen 3、RS-FEC Request Gen 2/Gen 3；Byte 2 USB4 SB Support、TBT3-Compatible Speeds
+  - TxFFE (0Dh)：Byte 0/1 各 lane 的 TxFFE Request、Rx Locked、Rx Active、Clock Switch Done、New Request；Byte 2/3 各 lane 的 TxFFE Setting、Request Done、Tx Active
+  - Reserved bits 不為 0 時會標示 `[Rsvd bits set]`
+  - 例：`Data[1]: 0xB3 (Enabling Req L0=1 L1=1, Bonding=1, Gen3=1, RS-FEC Req Gen2=0 Gen3=1)`
 
 錯誤標示（紅色 bubble）：Framing Err、CRC ERR / CLSE ERR、Length Err、Timeout、Protocol Err。
 transaction 以外的 byte 會顯示為黃色 `Unknown`。
@@ -42,12 +47,14 @@ src/
 ├── SBUAnalyzerSettings.*       # UI 設定
 ├── SBUSimulationDataGenerator.*# Demo 模式模擬波形（LT / AT / RT / stuffing / 錯誤 CRC）
 ├── SBUChecksum.*               # USB4 CRC-16、SB 暫存器名稱表
+├── SBURegisters.*              # 暫存器欄位解析 (Link Configuration、TxFFE)
 └── SBUTypes.h                  # STX / LSE / LEN 解析、frame 類型、旗標
 ```
 
 可自行擴充的位置（`grep -rn "TODO(SBU)" src/`）：
 
 - `SBUChecksum.cpp` `RegisterName()`：加入 vendor specific 暫存器名稱
+- `SBURegisters.cpp` `DecodeRegisterByte()`：加入其他暫存器的欄位解析
 - `SBUAnalyzer.cpp` `OnTransactionComplete()`：transaction 層的進階解析（例如配對 command / response、解析 Link Configuration 各 bit）
 - `SBUSimulationDataGenerator.cpp`：換成實際擷取到的序列
 
