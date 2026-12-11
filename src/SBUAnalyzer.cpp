@@ -1,6 +1,7 @@
 #include "SBUAnalyzer.h"
 #include "SBUAnalyzerSettings.h"
 #include "SBUChecksum.h"
+#include "SBURegisters.h"
 
 #include <AnalyzerChannelData.h>
 #include <string>
@@ -459,10 +460,16 @@ void SBUAnalyzer::EmitFrame( SBUFrameType type, U64 start, U64 end, U64 data1, U
         v2.AddString( "access", SbIsWrite( b ) ? "write" : "read" );
         break;
     case SB_FRAME_DATA:
+    {
         type_name = "DATA";
         v2.AddInteger( "index", static_cast<S64>( data2 & 0xFF ) );
         v2.AddByte( "data", b );
+        const std::string decoded =
+            SBURegisters::DecodeRegisterByte( static_cast<U8>( ( data2 >> 8 ) & 0xFF ), static_cast<U32>( data2 & 0xFF ), b, true );
+        if( !decoded.empty() )
+            v2.AddString( "decoded", decoded.c_str() );
         break;
+    }
     case SB_FRAME_RESULT:
         type_name = "RESULT";
         v2.AddByte( "data", b );
