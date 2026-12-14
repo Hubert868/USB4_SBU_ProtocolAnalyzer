@@ -53,11 +53,40 @@ enum SBUFrameFlag : U8
     SB_FLAG_CRC_ERROR = 0x02,     // CRC 不符 / CLSE 不是 ~LSE
     SB_FLAG_TIMEOUT = 0x04,       // transaction 中途逾時
     SB_FLAG_LENGTH_ERROR = 0x08,  // 資料長度與 LEN/WnR 不符，或超過上限
-    SB_FLAG_PROTOCOL_ERROR = 0x10 // DLE 後接了非 FEh / ETX 的 symbol 等
+    SB_FLAG_PROTOCOL_ERROR = 0x10, // DLE 後接了非 FEh / ETX 的 symbol 等
+    SB_FLAG_FORWARD_ERROR = 0x20   // 與轉送通道比對：不一致或缺少
 };
 
-static const U8 SB_ERROR_FLAGS_MASK =
-    SB_FLAG_FRAMING_ERROR | SB_FLAG_CRC_ERROR | SB_FLAG_TIMEOUT | SB_FLAG_LENGTH_ERROR | SB_FLAG_PROTOCOL_ERROR;
+static const U8 SB_ERROR_FLAGS_MASK = SB_FLAG_FRAMING_ERROR | SB_FLAG_CRC_ERROR | SB_FLAG_TIMEOUT | SB_FLAG_LENGTH_ERROR |
+                                      SB_FLAG_PROTOCOL_ERROR | SB_FLAG_FORWARD_ERROR;
+
+// ---- 轉送比對結果 (存在 END frame) -------------------------------------------
+//   END frame：mData1 = ETX | (本端 byte << 8) | (轉送端 byte << 16) | (不一致的 body index << 24)
+//                       | (body 長度 << 32)
+//              mData2 = 狀態 (bits 3:0) | (延遲 ns，有號) << 4
+enum SBForwardStatus : U8
+{
+    SB_FWD_NONE = 0,     // 未啟用比對
+    SB_FWD_MATCH = 1,    // 內容完全一致
+    SB_FWD_MISMATCH = 2, // 有 byte 不同
+    SB_FWD_LENGTH = 3,   // 長度不同
+    SB_FWD_MISSING = 4,  // 時間窗內找不到轉送的 transaction
+    SB_FWD_SKIPPED = 5,  // 此類型不比對 (依設定)
+    SB_FWD_BROKEN = 6    // 轉送端有對應的 transaction，但格式損壞 (無法完整解析)
+};
+
+inline U64 SbPackForward( SBForwardStatus status, S64 delay_ns )
+{
+    return ( static_cast<U64>( delay_ns ) << 4 ) | static_cast<U64>( status & 0x0F );
+}
+inline SBForwardStatus SbForwardStatus( U64 data2 )
+{
+    return static_cast<SBForwardStatus>( data2 & 0x0F );
+}
+inline S64 SbForwardDelayNs( U64 data2 )
+{
+    return static_cast<S64>( data2 ) >> 4;
+}
 
 // ---- STX 解析 (Table 4-4 / 4-6 / 4-10) ----------------------------------------
 //   bits[7:6] Start：00b = AT, 01b = RT     (LT 的 LSE 則是 10b)

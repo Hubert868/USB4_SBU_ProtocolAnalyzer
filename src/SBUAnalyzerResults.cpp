@@ -2,10 +2,12 @@
 #include "SBUAnalyzer.h"
 #include "SBUAnalyzerSettings.h"
 #include "SBUChecksum.h"
+#include "SBUDecoder.h"
 #include "SBURegisters.h"
 #include "SBUTypes.h"
 
 #include <AnalyzerHelpers.h>
+#include <cstdio>
 #include <fstream>
 
 SBUAnalyzerResults::SBUAnalyzerResults( SBUAnalyzer* analyzer, SBUAnalyzerSettings* settings )
@@ -215,10 +217,65 @@ std::vector<std::string> SBUAnalyzerResults::Describe( const Frame& f, DisplayBa
     }
 
     case SB_FRAME_END:
-        s.push_back( "E" );
-        s.push_back( "ETX" );
-        s.push_back( "DLE ETX" + err );
+    {
+        const SBForwardStatus st = SbForwardStatus( f.mData2 );
+        char delay[ 32 ];
+        snprintf( delay, sizeof( delay ), "%+.1f us", static_cast<double>( SbForwardDelayNs( f.mData2 ) ) / 1000.0 );
+        const U8 stx = static_cast<U8>( f.mData1 >> 40 );
+        const U8 ours = static_cast<U8>( f.mData1 >> 8 );
+        const U8 theirs = static_cast<U8>( f.mData1 >> 16 );
+        const size_t idx = static_cast<size_t>( ( f.mData1 >> 24 ) & 0xFF );
+        const size_t size = static_cast<size_t>( ( f.mData1 >> 32 ) & 0xFF );
+
+        switch( st )
+        {
+        case SB_FWD_MATCH:
+            s.push_back( "E" );
+            s.push_back( "ETX OK" );
+            s.push_back( "ETX Fwd OK" );
+            s.push_back( std::string( "DLE ETX | Fwd OK " ) + delay + err );
+            break;
+        case SB_FWD_MISMATCH:
+        {
+            const std::string field = SbBodyFieldName( stx, idx, size );
+            s.push_back( "E!" );
+            s.push_back( "Fwd ERR" );
+            s.push_back( "Fwd ERR @" + field );
+            s.push_back( "DLE ETX | Fwd MISMATCH @" + field + " " + Num( ours, base, 8 ) + "->" + Num( theirs, base, 8 ) + " (" + delay +
+                         ")" + err );
+            break;
+        }
+        case SB_FWD_LENGTH:
+            s.push_back( "E!" );
+            s.push_back( "Fwd ERR" );
+            s.push_back( "Fwd LEN ERR" );
+            s.push_back( "DLE ETX | Fwd LENGTH " + Dec( ours ) + "->" + Dec( theirs ) + " symbols (" + delay + ")" + err );
+            break;
+        case SB_FWD_MISSING:
+            s.push_back( "E!" );
+            s.push_back( "Fwd MISS" );
+            s.push_back( "Fwd MISSING" );
+            s.push_back( "DLE ETX | Fwd MISSING (not forwarded within " + Dec( mSettings->mMaxForwardDelayUs ) + " us)" + err );
+            break;
+        case SB_FWD_BROKEN:
+            s.push_back( "E!" );
+            s.push_back( "Fwd ERR" );
+            s.push_back( "Fwd BROKEN" );
+            s.push_back( std::string( "DLE ETX | Fwd BROKEN (forwarded copy malformed, " ) + delay + ")" + err );
+            break;
+        case SB_FWD_SKIPPED:
+            s.push_back( "E" );
+            s.push_back( "ETX" );
+            s.push_back( "DLE ETX | Fwd skipped" + err );
+            break;
+        default:
+            s.push_back( "E" );
+            s.push_back( "ETX" );
+            s.push_back( "DLE ETX" + err );
+            break;
+        }
         break;
+    }
 
     default:
         s.push_back( "?" );
@@ -276,6 +333,8 @@ void SBUAnalyzerResults::GenerateExportFile( const char* file, DisplayBase displ
             errors += "length ";
         if( frame.mFlags & SB_FLAG_PROTOCOL_ERROR )
             errors += "protocol ";
+        if( frame.mFlags & SB_FLAG_FORWARD_ERROR )
+            errors += "forward ";
 
         out << time_str << ",";
         if( packet_id != INVALID_RESULT_INDEX )

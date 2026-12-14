@@ -25,6 +25,8 @@ set(SOURCES
     src/SBUSimulationDataGenerator.h
     src/SBUChecksum.cpp
     src/SBUChecksum.h
+    src/SBUDecoder.cpp
+    src/SBUDecoder.h
     src/SBURegisters.cpp
     src/SBURegisters.h
     src/SBUTypes.h

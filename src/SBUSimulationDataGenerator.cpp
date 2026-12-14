@@ -5,9 +5,17 @@
 
 #include <AnalyzerHelpers.h>
 
+static const double kSymbolGapBits = 2.0;     // symbol 間隔 (實測約 2 µs)
+static const double kForwardDelayBits = 150.0; // 模擬 retimer 轉送延遲
+static const double kTransactionGapBits = 400.0;
+
 SBUSimulationDataGenerator::SBUSimulationDataGenerator()
-    : mSettings( NULL ), mSimulationSampleRateHz( 0 ), mSamplesPerBit( 1.0 ), mSampleAccumulator( 0.0 ), mStep( 0 )
+    : mSettings( NULL ), mSimulationSampleRateHz( 0 ), mSamplesPerBit( 1.0 ), mStep( 0 ), mHasCompare( false )
 {
+    mMain.channel = NULL;
+    mMain.fraction = 0.0;
+    mCopy.channel = NULL;
+    mCopy.fraction = 0.0;
 }
 
 SBUSimulationDataGenerator::~SBUSimulationDataGenerator()
@@ -20,11 +28,16 @@ void SBUSimulationDataGenerator::Initialize( U32 simulation_sample_rate, SBUAnal
     mSettings = settings;
     mSamplesPerBit = static_cast<double>( simulation_sample_rate ) / static_cast<double>( mSettings->mBitRate );
 
-    mSbuSimulationData.SetChannel( mSettings->mInputChannel );
-    mSbuSimulationData.SetSampleRate( simulation_sample_rate );
-    mSbuSimulationData.SetInitialBitState( mSettings->mIdleLevel == 1 ? BIT_LOW : BIT_HIGH );
+    const BitState idle = ( mSettings->mIdleLevel == 1 ) ? BIT_LOW : BIT_HIGH;
+    mMain.channel = mGroup.Add( mSettings->mInputChannel, simulation_sample_rate, idle );
+    mHasCompare = ( mSettings->mCompareChannel != UNDEFINED_CHANNEL );
+    if( mHasCompare )
+        mCopy.channel = mGroup.Add( mSettings->mCompareChannel, simulation_sample_rate, idle );
 }
 
+// =============================================================================
+//  Transaction 組裝
+// =============================================================================
 std::vector<U8> SBUSimulationDataGenerator::BuildLt( U8 lse )
 {
     std::vector<U8> out;
@@ -43,7 +56,7 @@ std::vector<U8> SBUSimulationDataGenerator::BuildAtRt( U8 stx, const std::vector
     if( corrupt_crc )
         crc ^= 0x0001;
 
-    std::vector<U8> payload = data; // data + LCRC + HCRC 需要 stuffing
+    std::vector<U8> payload = data;
     payload.push_back( static_cast<U8>( crc & 0xFF ) );
     payload.push_back( static_cast<U8>( crc >> 8 ) );
 
@@ -63,79 +76,118 @@ std::vector<U8> SBUSimulationDataGenerator::BuildAtRt( U8 stx, const std::vector
 
 void SBUSimulationDataGenerator::NextTransaction( std::vector<U8>& symbols )
 {
-    // =========================================================================
     // TODO(SBU): 可換成實際擷取到的 transaction 序列，方便離線測試
-    // =========================================================================
     switch( mStep % 7 )
     {
-    case 0: // LT_Resume, lane 0
-        symbols = BuildLt( 0x82 );
+    case 0:
+        symbols = BuildLt( 0x82 ); // LT_Resume, lane 0
         break;
-    case 1: // AT command：讀 Link Configuration (REG 0x0C, LEN 3)
-        symbols = BuildAtRt( 0x05, { 0x0C, 0x03 } );
+    case 1:
+        symbols = BuildAtRt( 0x05, { 0x0C, 0x03 } ); // AT Cmd：讀 Link Configuration
         break;
-    case 2: // AT response：00 B3 03 (與實際擷取相同)
-        symbols = BuildAtRt( 0x04, { 0x0C, 0x03, 0x00, 0xB3, 0x03 } );
+    case 2:
+        symbols = BuildAtRt( 0x04, { 0x0C, 0x03, 0x00, 0xB3, 0x03 } ); // AT Rsp
         break;
-    case 3: // AT command：寫 Opcode，資料含 FEh 測試 stuffing
-        symbols = BuildAtRt( 0x05, { 0x08, 0x84, 'N', 'V', 0xFE, 'R' } );
+    case 3:
+        symbols = BuildAtRt( 0x05, { 0x08, 0x84, 'N', 'V', 0xFE, 'R' } ); // 寫 Opcode，含 FEh
         break;
-    case 4: // AT response：寫入成功
-        symbols = BuildAtRt( 0x04, { 0x08, 0x84, 0x00 } );
+    case 4:
+        symbols = BuildAtRt( 0x04, { 0x08, 0x84, 0x00 } ); // 寫入成功
         break;
-    case 5: // Broadcast RT
-        symbols = BuildAtRt( 0x61, { 0x05, 0x31 } ); // STX: Start=01b, Broadcast=1, Index=0, Cmd=1
+    case 5:
+        symbols = BuildAtRt( 0x61, { 0x05, 0x31 } ); // Broadcast RT
         break;
-    default: // 故意錯誤 CRC
-        symbols = BuildAtRt( 0x04, { 0x0C, 0x03, 0x00, 0xB3, 0x03 }, true );
+    default:
+        symbols = BuildAtRt( 0x04, { 0x0C, 0x03, 0x00, 0xB3, 0x03 }, true ); // 錯誤 CRC
         break;
     }
-    mStep++;
 }
 
+// =============================================================================
+//  波形輸出
+// =============================================================================
 U32 SBUSimulationDataGenerator::GenerateSimulationData( U64 largest_sample_requested, U32 sample_rate,
                                                         SimulationChannelDescriptor** simulation_channel )
 {
     const U64 adjusted_largest_sample =
         AnalyzerHelpers::AdjustSimulationTargetSample( largest_sample_requested, sample_rate, mSimulationSampleRateHz );
 
-    while( mSbuSimulationData.GetCurrentSampleNumber() < adjusted_largest_sample )
+    while( mMain.channel->GetCurrentSampleNumber() < adjusted_largest_sample )
     {
         std::vector<U8> symbols;
         NextTransaction( symbols );
-        for( size_t i = 0; i < symbols.size(); i++ )
+
+        const U64 start = mMain.channel->GetCurrentSampleNumber();
+        WriteSymbols( mMain, symbols );
+        const U64 main_end = mMain.channel->GetCurrentSampleNumber();
+
+        if( mHasCompare )
         {
-            WriteSymbol( symbols[ i ] );
-            AdvanceBits( 2.0 ); // symbol 間隔 (實測約 2 µs)
+            AdvanceTo( mCopy, start ); // 兩通道時間對齊
+            const bool drop = ( mStep % 9 ) == 8;
+            const bool corrupt = ( mStep % 5 ) == 4;
+            if( !drop )
+            {
+                std::vector<U8> copy = symbols;
+                if( corrupt && copy.size() > 3 && copy[ 2 ] != SB_DLE && copy[ 2 ] != SB_ETX )
+                    copy[ 2 ] ^= 0x01; // 改錯第 3 個 symbol (REG 或 CLSE)
+                AdvanceTo( mCopy, main_end + static_cast<U64>( kForwardDelayBits * mSamplesPerBit ) );
+                WriteSymbols( mCopy, copy );
+            }
         }
-        AdvanceBits( 300.0 ); // transaction 間隔
+
+        mStep++;
+
+        // 下一筆從兩通道都閒置之後開始
+        U64 next = mMain.channel->GetCurrentSampleNumber();
+        if( mHasCompare && mCopy.channel->GetCurrentSampleNumber() > next )
+            next = mCopy.channel->GetCurrentSampleNumber();
+        next += static_cast<U64>( kTransactionGapBits * mSamplesPerBit );
+        AdvanceTo( mMain, next );
+        if( mHasCompare )
+            AdvanceTo( mCopy, next );
     }
 
-    *simulation_channel = &mSbuSimulationData;
-    return 1;
+    *simulation_channel = mGroup.GetArray();
+    return mGroup.GetCount();
 }
 
-void SBUSimulationDataGenerator::WriteSymbol( U8 value )
+void SBUSimulationDataGenerator::AdvanceTo( Writer& w, U64 sample )
 {
-    WriteLogicalBit( 0, 1.0 ); // start
-    for( U32 i = 0; i < 8; i++ )
-        WriteLogicalBit( ( value >> i ) & 1, 1.0 ); // bit0 先
-    WriteLogicalBit( 1, 1.0 ); // stop
+    const U64 cur = w.channel->GetCurrentSampleNumber();
+    if( sample > cur )
+        w.channel->Advance( static_cast<U32>( sample - cur ) );
 }
 
-void SBUSimulationDataGenerator::WriteLogicalBit( U32 bit, double bit_count )
+void SBUSimulationDataGenerator::AdvanceBits( Writer& w, double bits )
+{
+    w.fraction += bits * mSamplesPerBit;
+    const U32 samples = static_cast<U32>( w.fraction );
+    w.fraction -= samples;
+    if( samples > 0 )
+        w.channel->Advance( samples );
+}
+
+void SBUSimulationDataGenerator::WriteBit( Writer& w, U32 bit )
 {
     const bool inverted = ( mSettings->mIdleLevel == 1 );
-    const BitState level = ( ( bit != 0 ) != inverted ) ? BIT_HIGH : BIT_LOW;
-    mSbuSimulationData.TransitionIfNeeded( level );
-    AdvanceBits( bit_count );
+    w.channel->TransitionIfNeeded( ( ( bit != 0 ) != inverted ) ? BIT_HIGH : BIT_LOW );
+    AdvanceBits( w, 1.0 );
 }
 
-void SBUSimulationDataGenerator::AdvanceBits( double bit_count )
+void SBUSimulationDataGenerator::WriteSymbol( Writer& w, U8 value )
 {
-    mSampleAccumulator += bit_count * mSamplesPerBit;
-    const U32 samples = static_cast<U32>( mSampleAccumulator );
-    mSampleAccumulator -= samples;
-    if( samples > 0 )
-        mSbuSimulationData.Advance( samples );
+    WriteBit( w, 0 ); // start
+    for( U32 i = 0; i < 8; i++ )
+        WriteBit( w, ( value >> i ) & 1 );
+    WriteBit( w, 1 ); // stop
+}
+
+void SBUSimulationDataGenerator::WriteSymbols( Writer& w, const std::vector<U8>& symbols )
+{
+    for( size_t i = 0; i < symbols.size(); i++ )
+    {
+        WriteSymbol( w, symbols[ i ] );
+        AdvanceBits( w, kSymbolGapBits );
+    }
 }
