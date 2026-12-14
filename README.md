@@ -65,6 +65,55 @@ SoC ◄──SBU_RX── Retimer ◄──P1_SBU1── 對端
 - `DLE ETX` 要等比對通道解到「結束時間 + Max Forward Delay」才會顯示，所以擷取結束前最後這段時間內的 transaction 不會有 `DLE ETX` bubble。
 - 只顯示**第一個**不同的欄位。
 
+### 設定步驟
+
+1. 在**來源**通道加一個 SBU Protocol Analyzer，例如 SBU_TX
+2. **Forwarded Copy Channel** 選 retimer 轉送後的同方向通道，例如 P1_SBU2。請對照上表，注意不要選到反方向的線
+3. Max Forward Delay 先用預設 1000 µs，Compare 選 `AT only`，按 Save
+4. 確認通道選對：被選為比對的通道，左側標籤會出現 `SBU Protocol Analyzer - Forwarded copy`
+
+## 硬體設計變更時的調整
+
+解碼器只依 USB4 規格解析，不知道板子的電路。**協議層的差異會自動處理，接線和拓撲的改變要手動調整設定。**
+
+**自動對應（不用改設定）：**
+
+- 換 SoC 或 retimer 廠牌、韌體改版（只要符合 USB4 sideband 規格）
+- 暫存器內容、讀寫長度、transaction 數量
+- retimer 轉送延遲改變（在 Max Forward Delay 內都會照實顯示）
+- retimer 從 store-and-forward 改為 cut-through（負延遲也判定為 OK）
+
+**需要手動調整：**
+
+| 硬體改變 | 調整方式 |
+|---|---|
+| 探棒接點、port 或通道對應改變 | 每個 analyzer 重新選 **SBU** 與 **Forwarded Copy Channel** |
+| 拿掉 retimer（SoC 直通接頭） | Forwarded Copy Channel 設為 **None** |
+| 改用被動 mux / re-driver | 設為 **None**。前後兩端幾乎同時出現，探棒間的時間差可能讓轉送看起來早於來源，導致誤判 |
+| 串接多顆 retimer | 每一跳各設一組比對，例如 SoC→Retimer1、Retimer1→Retimer2 |
+| retimer 延遲變大 | 調大 **Max Forward Delay** |
+| 訊號路徑加了反相電路 / level shifter | **Idle Level** 改為 Idle Low |
+| SBU 電壓改變（例如 3.3 V → 1.8 V） | 改 Logic 2 **裝置設定**的電壓閾值（不在 analyzer 裡） |
+| 走線變長、邊緣變差 | 提高取樣率（建議 ≥ 25 MS/s） |
+
+只有協議本身改變（新版規格新增暫存器或 transaction 類型），或要解析 vendor specific 暫存器時，才需要改程式，修改位置見「檔案架構」。
+
+**建議：** 每種板子設定好後，用 Logic 2 的 **File → Save** 存成 `.sal` 範本（例如 `ProjectA_Port1.sal`），下次量同款板子直接開啟。
+
+## 疑難排解
+
+| 現象 | 可能原因與處理 |
+|---|---|
+| analyzer 設定裡沒有 Forwarded Copy Channel 等項目 | 載入的是舊版 DLL。關閉 Logic 2 → 覆蓋 dll → 重開 |
+| Data Table 沒有 `forward` 等欄位 | ① Forwarded Copy Channel 還是 None；② 這些欄位只出現在 `ETX` 那一列；③ 欄位較多，往右捲，或用 Data 標題旁的表格圖示選擇要顯示的欄位 |
+| 大量 `Fwd MISSING`，但轉送端波形明明有資料 | ① **選錯比對通道**（最常見，例如選成反方向的線）；② 延遲超過 Max Forward Delay，請調大 |
+| link 剛建立時連續 `Fwd MISSING` | 對端或 retimer 尚未就緒，來源每隔一段時間重送，這屬正常；等出現第一筆 `Fwd OK` 即可 |
+| 全部都是黃色 `Unknown` | bit rate 或 Idle Level 設錯，或取樣率太低 |
+| 某條線固定在另一條線開始傳送時，出現孤立的 `Unknown` 短脈衝 | 不是資料。如果每次都跟另一條線同步出現，可能是 SBU1/SBU2 之間的耦合，或 retimer 切換時的瞬間行為，建議用示波器確認幅度與波形 |
+| 最後一筆 transaction 沒有 `DLE ETX` bubble | 比對要等轉送端解到「結束 + Max Forward Delay」，擷取在這段時間內結束就不會顯示 |
+
+**搜尋小技巧**（Data 上方的搜尋框）：`mismatch`、`missing` 找出比對錯誤；`forward` 找出所有比對錯誤（error 欄）；`crc` 找 CRC 錯誤；`ETX` 列出所有比對結果。
+
 ## 設定項目
 
 | 設定 | 預設 | 說明 |
